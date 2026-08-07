@@ -195,6 +195,7 @@ export type RunPreRequestScriptOptions =
       cookies: Cookie[] | null // Exclusive to the Desktop App
       experimentalScriptingSandbox: true
       hoppFetchHook?: HoppFetchHook // Optional hook for hopp.fetch() implementation
+      executeRequestHook?: HoppExecuteRequestHook // Optional hook for hopp.executeRequest() implementation
     }
   | {
       envs: TestResult["envs"]
@@ -370,3 +371,54 @@ export type HoppFetchHook = (
   input: RequestInfo | URL,
   init?: RequestInit
 ) => Promise<Response>
+
+/**
+ * The response of a request executed via hopp.executeRequest(),
+ * as exposed to the calling pre-request script.
+ */
+export type HoppExecutedRequestResponse = {
+  /** Status code of the executed request's response */
+  status: number
+
+  /** Status text of the executed request's response (e.g., "OK", "Not Found") */
+  statusText: string
+
+  /** List of headers returned by the executed request */
+  headers: { key: string; value: string }[]
+
+  /**
+   * Body of the executed request's response. This will be the parsed JSON
+   * object if the response has a JSON content type, else the raw body string
+   * (mirrors the `body` behavior of the response object in test scripts).
+   */
+  body: string | object
+
+  /** Time taken for the executed request to complete in milliseconds */
+  responseTime: number
+}
+
+/**
+ * Hook function for implementing hopp.executeRequest()
+ *
+ * This hook is called when pre-request scripts invoke
+ * `hopp.executeRequest(requestNameOrID)` to run another saved request from
+ * the current collections before the current one. The implementation is
+ * expected to:
+ *
+ * - Resolve the target request by name (or stable ID) within the requests
+ *   available to the current workspace/session
+ * - Execute it through the same pipeline a manual "Send" would use
+ *   (pre-request/test scripts, environment resolution, the active
+ *   interceptor), awaiting full completion
+ * - Detect circular dependencies and reject with a descriptive error
+ * - Reject if the target request fails to execute or returns a non-2xx status
+ *
+ * The promise resolution/rejection is bridged into the sandbox, so user
+ * scripts `await` real completion and see thrown errors on failure.
+ *
+ * @param requestNameOrID - Name or ID of the request to execute
+ * @returns Promise<HoppExecutedRequestResponse> - The executed request's response
+ */
+export type HoppExecuteRequestHook = (
+  requestNameOrID: string
+) => Promise<HoppExecutedRequestResponse>

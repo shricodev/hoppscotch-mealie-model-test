@@ -183,6 +183,39 @@
     // (injected in cage.ts during sandbox initialization), not the native browser fetch.
     // This allows requests to respect interceptor settings.
     fetch: fetch,
+
+    // Executes another saved request from the current collections and resolves
+    // with its response ({ status, statusText, headers, body, responseTime }).
+    // The host environment provides the actual execution via the
+    // executeRequestHook (exposed here as globalThis.__hoppExecuteRequest by the
+    // execute-request cage module), which runs the target request through the
+    // same pipeline (scripts, environment resolution, active interceptor) as a
+    // manual "Send". Always await this — the calling script (and therefore the
+    // current request) only proceeds once the dependency request completes.
+    // Rejects if the target request is not found, a circular dependency is
+    // detected, or the target request fails to execute successfully.
+    executeRequest: (requestNameOrID) => {
+      if (
+        typeof requestNameOrID !== "string" ||
+        requestNameOrID.trim().length === 0
+      ) {
+        return Promise.reject(
+          new Error(
+            "hopp.executeRequest() expects a non-empty request name or ID"
+          )
+        )
+      }
+
+      if (typeof globalThis.__hoppExecuteRequest !== "function") {
+        return Promise.reject(
+          new Error(
+            "hopp.executeRequest() is not supported in this environment"
+          )
+        )
+      }
+
+      return globalThis.__hoppExecuteRequest(requestNameOrID)
+    },
   }
 
   // Make global fetch() an alias to hopp.fetch()

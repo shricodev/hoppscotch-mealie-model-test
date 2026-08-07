@@ -1816,6 +1816,79 @@ export function getRESTCollectionByRefId(ref_id: string) {
   }
 }
 
+/**
+ * A REST request found via `findRESTRequestByNameOrID`, along with the chain
+ * of ancestors (the root collection first, the directly containing
+ * collection/folder last) so callers can resolve inherited
+ * auth/headers/variables/scripts for the request.
+ */
+export type RESTRequestLookupResult = {
+  request: HoppRESTRequest
+  ancestors: HoppCollection[]
+}
+
+/**
+ * Finds a REST request in the personal collections by its stable ID
+ * (`_ref_id`, falling back to `id`) or by its exact name. Matching by ID is
+ * attempted first; name matching is a depth-first search and returns the
+ * first match when multiple requests share the same name.
+ *
+ * @param nameOrID the request name or ID to look up
+ * @returns the request and its ancestor chain, or null when no request matches
+ */
+export function findRESTRequestByNameOrID(
+  nameOrID: string
+): RESTRequestLookupResult | null {
+  const walk = (
+    collections: HoppCollection[],
+    ancestors: HoppCollection[]
+  ): RESTRequestLookupResult | null => {
+    for (const collection of collections) {
+      const chain = [...ancestors, collection]
+
+      for (const request of collection.requests) {
+        if (request._ref_id === nameOrID || request.id === nameOrID) {
+          return { request, ancestors: chain }
+        }
+      }
+
+      const foundInFolders = walk(collection.folders, chain)
+      if (foundInFolders) {
+        return foundInFolders
+      }
+    }
+
+    return null
+  }
+
+  const walkByName = (
+    collections: HoppCollection[],
+    ancestors: HoppCollection[]
+  ): RESTRequestLookupResult | null => {
+    for (const collection of collections) {
+      const chain = [...ancestors, collection]
+
+      for (const request of collection.requests) {
+        if (request.name === nameOrID) {
+          return { request, ancestors: chain }
+        }
+      }
+
+      const foundInFolders = walkByName(collection.folders, chain)
+      if (foundInFolders) {
+        return foundInFolders
+      }
+    }
+
+    return null
+  }
+
+  return (
+    walk(restCollectionStore.value.state, []) ??
+    walkByName(restCollectionStore.value.state, [])
+  )
+}
+
 export function editRESTCollection(
   collectionIndex: number,
   partialCollection: Partial<HoppCollection>

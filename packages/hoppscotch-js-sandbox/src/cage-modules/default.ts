@@ -7,13 +7,15 @@ import {
   timers,
   urlPolyfill,
 } from "faraday-cage/modules"
-import type { HoppFetchHook } from "~/types"
+import type { HoppExecuteRequestHook, HoppFetchHook } from "~/types"
 import { customCryptoModule } from "./crypto"
+import { executeRequestModule } from "./execute-request"
 import { customFetchModule } from "./fetch"
 
 type DefaultModulesConfig = {
   handleConsoleEntry?: (consoleEntries: ConsoleEntry) => void
   hoppFetchHook?: HoppFetchHook
+  executeRequestHook?: HoppExecuteRequestHook
 }
 
 export const defaultModules = (config?: DefaultModulesConfig) => {
@@ -68,6 +70,10 @@ export const defaultModules = (config?: DefaultModulesConfig) => {
     // Use custom fetch module with HoppFetchHook
     customFetchModule({
       fetchImpl: config?.hoppFetchHook,
+    }),
+    // Cross-request execution backing hopp.executeRequest()
+    executeRequestModule({
+      executeRequestHook: config?.executeRequestHook,
     }),
     encoding(),
     timers(),

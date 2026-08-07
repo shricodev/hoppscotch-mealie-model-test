@@ -4,7 +4,12 @@ import * as TE from "fp-ts/lib/TaskEither"
 import { cloneDeep } from "lodash"
 
 import { defaultModules, preRequestModule } from "~/cage-modules"
-import { HoppFetchHook, SandboxPreRequestResult, TestResult } from "~/types"
+import {
+  HoppExecuteRequestHook,
+  HoppFetchHook,
+  SandboxPreRequestResult,
+  TestResult,
+} from "~/types"
 import { acquireCage, resetCage, isInfraError } from "~/utils/cage"
 
 /**
@@ -17,7 +22,8 @@ const executePreRequestOnCage = async (
   envs: TestResult["envs"],
   request: HoppRESTRequest,
   cookies: Cookie[] | null,
-  hoppFetchHook?: HoppFetchHook
+  hoppFetchHook?: HoppFetchHook,
+  executeRequestHook?: HoppExecuteRequestHook
 ): Promise<E.Either<string, SandboxPreRequestResult> | "retry"> => {
   let finalEnvs = envs
   let finalRequest = request
@@ -32,6 +38,7 @@ const executePreRequestOnCage = async (
   const result = await cage.runCode(preRequestScript, [
     ...defaultModules({
       hoppFetchHook,
+      executeRequestHook,
     }),
 
     preRequestModule(
@@ -102,7 +109,8 @@ export const runPreRequestScriptWithFaradayCage = (
   envs: TestResult["envs"],
   request: HoppRESTRequest,
   cookies: Cookie[] | null,
-  hoppFetchHook?: HoppFetchHook
+  hoppFetchHook?: HoppFetchHook,
+  executeRequestHook?: HoppExecuteRequestHook
 ): TE.TaskEither<string, SandboxPreRequestResult> => {
   return () =>
     (async () => {
@@ -115,7 +123,8 @@ export const runPreRequestScriptWithFaradayCage = (
           envs,
           request,
           cookies,
-          hoppFetchHook
+          hoppFetchHook,
+          executeRequestHook
         )
 
         if (firstAttempt !== "retry") {
@@ -130,7 +139,8 @@ export const runPreRequestScriptWithFaradayCage = (
           envs,
           request,
           cookies,
-          hoppFetchHook
+          hoppFetchHook,
+          executeRequestHook
         )
 
         if (retryResult === "retry") {

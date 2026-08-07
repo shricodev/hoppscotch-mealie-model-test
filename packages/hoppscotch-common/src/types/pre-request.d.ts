@@ -355,6 +355,52 @@ declare namespace hopp {
     input: RequestInfo | URL,
     init?: RequestInit
   ): Promise<Response>
+
+  /**
+   * The response of a request executed via hopp.executeRequest()
+   */
+  interface HoppExecutedRequestResponse {
+    /** Status code of the executed request's response */
+    status: number
+    /** Status text of the executed request's response (e.g., "OK", "Not Found") */
+    statusText: string
+    /** List of headers returned by the executed request */
+    headers: { key: string; value: string }[]
+    /**
+     * Body of the executed request's response. Parsed JSON object if the
+     * response has a JSON content type, otherwise the raw body string.
+     */
+    body: any
+    /** Time taken for the executed request to complete in milliseconds */
+    responseTime: number
+  }
+
+  /**
+   * Executes another saved request from the current collections and resolves
+   * with its response. The target request runs through the same pipeline as a
+   * manual "Send" (its own pre-request/test scripts, environment resolution
+   * and the active interceptor all apply).
+   *
+   * Always `await` this function — the calling script (and therefore the
+   * current request) only continues once the target request has fully
+   * completed. Nested dependencies are supported.
+   *
+   * Rejects with an error when the target request cannot be found, when a
+   * circular dependency is detected, or when the target request fails to
+   * execute successfully (script error, network error or non-2xx status).
+   *
+   * @param requestNameOrID - Name or ID of the request to execute
+   * @returns Promise that resolves to the executed request's response
+   *
+   * @example
+   * ```ts
+   * const loginResponse = await hopp.executeRequest("Login")
+   * hopp.env.set("authToken", loginResponse.body.token)
+   * ```
+   */
+  function executeRequest(
+    requestNameOrID: string
+  ): Promise<HoppExecutedRequestResponse>
 }
 
 /**

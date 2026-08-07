@@ -11,17 +11,19 @@ export const runPreRequestScript = (
   const { envs, experimentalScriptingSandbox = true } = options
 
   if (experimentalScriptingSandbox) {
-    const { request, cookies, hoppFetchHook } = options as Extract<
-      RunPreRequestScriptOptions,
-      { experimentalScriptingSandbox: true }
-    >
+    const { request, cookies, hoppFetchHook, executeRequestHook } =
+      options as Extract<
+        RunPreRequestScriptOptions,
+        { experimentalScriptingSandbox: true }
+      >
 
     return runPreRequestScriptWithFaradayCage(
       preRequestScript,
       envs,
       request,
       cookies,
-      hoppFetchHook
+      hoppFetchHook,
+      executeRequestHook
     )
   }
 

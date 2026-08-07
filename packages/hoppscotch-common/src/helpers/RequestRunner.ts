@@ -1,6 +1,7 @@
 import {
   Cookie,
   Environment,
+  HoppCollection,
   HoppCollectionVariable,
   HoppRESTHeader,
   HoppRESTHeaders,
@@ -8,6 +9,8 @@ import {
   HoppRESTRequestVariable,
 } from "@hoppscotch/data"
 import {
+  HoppExecutedRequestResponse,
+  HoppExecuteRequestHook,
   SandboxPreRequestResult,
   SandboxTestResult,
   TestDescriptor,
@@ -18,7 +21,7 @@ import * as E from "fp-ts/Either"
 import * as O from "fp-ts/Option"
 import { flow, pipe } from "fp-ts/function"
 import { cloneDeep, isEqual } from "lodash-es"
-import { Observable, Subject } from "rxjs"
+import { Observable, Subject, firstValueFrom } from "rxjs"
 import { filter } from "rxjs/operators"
 import { Ref } from "vue"
 
@@ -43,6 +46,7 @@ import {
   setSelectedEnvironmentIndex,
   updateEnvironment,
 } from "~/newstore/environments"
+import { findRESTRequestByNameOrID } from "~/newstore/collections"
 import { platform } from "~/platform"
 import { CookieJarService } from "~/services/cookie-jar.service"
 import {
@@ -72,7 +76,10 @@ import {
   nonSecretKeysOf,
   frozenInitialValueForWire,
 } from "./utils/scriptEnvWriteback"
-import { transformInheritedCollectionVariablesToAggregateEnv } from "./utils/inheritedCollectionVarTransformer"
+import {
+  populateValuesInInheritedCollectionVars,
+  transformInheritedCollectionVariablesToAggregateEnv,
+} from "./utils/inheritedCollectionVarTransformer"
 import { isJSONContentType } from "./utils/contenttypes"
 import { applyScriptRequestUpdates } from "./experimental-sandbox-integration"
 
@@ -359,7 +366,8 @@ const delegatePreRequestScriptRunner = (
     temp: Environment["variables"]
   },
   cookies: Cookie[] | null,
-  inheritedPreRequestScripts: string[] = []
+  inheritedPreRequestScripts: string[] = [],
+  executeRequestHook?: HoppExecuteRequestHook
 ): Promise<E.Either<string, SandboxPreRequestResult>> => {
   const { preRequestScript } = request
   const experimentalScriptingSandbox = EXPERIMENTAL_SCRIPTING_SANDBOX.value
@@ -396,7 +404,306 @@ const delegatePreRequestScriptRunner = (
     cookies,
     experimentalScriptingSandbox: true,
     hoppFetchHook,
+    executeRequestHook,
   })
+}
+
+/**
+ * A single frame in a cross-request execution chain. The chain tracks every
+ * request currently being executed via `hopp.executeRequest()` (with the
+ * initially sent request as the first frame) so circular dependencies can be
+ * detected before they cause unbounded recursion.
+ */
+type ExecuteRequestChainFrame = {
+  /** Stable identity of the request (`_ref_id`, falling back to `id`, then name) */
+  key: string
+  /** Display name of the request, used in error messages */
+  name: string
+}
+
+const getRequestChainFrame = (
+  request: HoppRESTRequest
+): ExecuteRequestChainFrame => ({
+  key: request._ref_id ?? request.id ?? request.name,
+  name: request.name,
+})
+
+/**
+ * Creates the host-side implementation of `hopp.executeRequest()` for a
+ * pre-request script run. The hook looks the target request up in the
+ * personal collections (by ID or name), guards against circular dependencies
+ * using the given execution chain, executes the request through the regular
+ * request pipeline and resolves with its response. Any failure (unknown
+ * request, circular dependency, script/network/non-2xx failure) rejects the
+ * promise, which surfaces as a thrown error inside the calling script.
+ */
+const createHoppExecuteRequestHook = (
+  chain: ExecuteRequestChainFrame[]
+): HoppExecuteRequestHook => {
+  return async (requestNameOrID: string) => {
+    const match = findRESTRequestByNameOrID(requestNameOrID)
+
+    if (!match) {
+      throw new Error(
+        `hopp.executeRequest: could not find a request with name or ID "${requestNameOrID}" in the current collections`
+      )
+    }
+
+    const frame = getRequestChainFrame(match.request)
+
+    const cycleStartIndex = chain.findIndex(
+      (existing) => existing.key === frame.key || existing.name === frame.name
+    )
+
+    if (cycleStartIndex !== -1) {
+      const cyclePath = [
+        ...chain.slice(cycleStartIndex).map((existing) => existing.name),
+        frame.name,
+      ].join(" -> ")
+
+      throw new Error(
+        `hopp.executeRequest: circular dependency detected between requests: ${cyclePath}`
+      )
+    }
+
+    return executeDependencyRequest(match.request, match.ancestors, [
+      ...chain,
+      frame,
+    ])
+  }
+}
+
+/**
+ * Executes a request targeted by `hopp.executeRequest()`. Reuses the exact
+ * same pipeline pieces as a manual "Send" (inherited collection/folder
+ * properties, pre-request & test scripts, environment resolution, and the
+ * active interceptor via `createRESTNetworkRequestStream`), so behavior —
+ * including proxy/interceptor settings — stays consistent with the rest of
+ * the app.
+ *
+ * Environment variable changes made by the dependency's scripts are persisted
+ * the same way they would be when running the request on its own.
+ */
+const executeDependencyRequest = async (
+  targetRequest: HoppRESTRequest,
+  ancestors: HoppCollection[],
+  chain: ExecuteRequestChainFrame[]
+): Promise<HoppExecutedRequestResponse> => {
+  // Resolve inherited properties from the containing collection/folder chain,
+  // mirroring how the collection runner (TestRunnerService.runTestCollection)
+  // computes them
+  let inheritedAuth: HoppRESTRequest["auth"] = {
+    authType: "none",
+    authActive: false,
+  }
+  let inheritedHeaders: HoppRESTHeaders = []
+  let inheritedVariables: HoppCollectionVariable[] = []
+  let parentID: string | undefined = undefined
+  const inheritedPreRequestScripts: string[] = []
+  const inheritedTestScripts: string[] = []
+
+  for (const collection of ancestors) {
+    inheritedAuth =
+      collection.auth?.authType === "inherit" && collection.auth.authActive
+        ? inheritedAuth
+        : ((collection.auth as HoppRESTRequest["auth"] | undefined) ??
+          inheritedAuth)
+
+    inheritedHeaders = [
+      ...inheritedHeaders,
+      ...(collection.headers as HoppRESTHeaders),
+    ]
+
+    inheritedVariables = [
+      ...populateValuesInInheritedCollectionVars(
+        inheritedVariables,
+        parentID ?? collection._ref_id ?? collection.id
+      ),
+      ...populateValuesInInheritedCollectionVars(
+        collection.variables,
+        collection._ref_id ?? collection.id
+      ),
+    ]
+
+    if (hasActualScript(collection.preRequestScript)) {
+      inheritedPreRequestScripts.push(collection.preRequestScript)
+    }
+    if (hasActualScript(collection.testScript)) {
+      inheritedTestScripts.push(collection.testScript)
+    }
+
+    parentID = collection._ref_id ?? collection.id
+  }
+
+  const resolvedRequest: HoppRESTRequest = {
+    ...targetRequest,
+    auth:
+      targetRequest.auth.authType === "inherit" && targetRequest.auth.authActive
+        ? inheritedAuth
+        : targetRequest.auth,
+    headers: [...inheritedHeaders, ...targetRequest.headers],
+  }
+
+  const cookieJarEntries = getCookieJarEntries()
+
+  const {
+    initialEnvID,
+    initialEnvironmentIndex,
+    initialEnvName,
+    initialEnvs,
+    initialEnvsForComparison,
+  } = captureInitialEnvironmentState()
+
+  // Nested `hopp.executeRequest()` calls from the dependency's own
+  // pre-request script continue the same chain, enabling both nested
+  // execution and circular dependency detection
+  const childHook = createHoppExecuteRequestHook(chain)
+
+  const preRequestScriptResult = await delegatePreRequestScriptRunner(
+    resolvedRequest,
+    initialEnvs,
+    cookieJarEntries,
+    inheritedPreRequestScripts,
+    childHook
+  )
+
+  if (E.isLeft(preRequestScriptResult)) {
+    throw new Error(
+      `Dependency request "${targetRequest.name}" failed: ${preRequestScriptResult.left}`
+    )
+  }
+
+  const finalRequestVariables = pipe(
+    resolvedRequest.requestVariables,
+    A.filter(({ active }) => active),
+    A.map(({ key, value }) => ({
+      key,
+      initialValue: value,
+      currentValue: value,
+      secret: false,
+    }))
+  )
+
+  const finalRequest = applyScriptRequestUpdates(
+    resolvedRequest,
+    preRequestScriptResult.right.updatedRequest
+  )
+
+  const effectiveRequest = await getEffectiveRESTRequest(finalRequest, {
+    id: "env-id",
+    v: 2,
+    name: "Env",
+    variables: filterNonEmptyEnvironmentVariables(
+      combineEnvVariables({
+        environments: {
+          ...preRequestScriptResult.right.updatedEnvs,
+          temp: getTemporaryVariables(),
+        },
+        requestVariables: finalRequestVariables,
+        collectionVariables: inheritedVariables,
+      })
+    ),
+  })
+
+  const [stream] = createRESTNetworkRequestStream(effectiveRequest)
+
+  const res = await firstValueFrom(
+    stream.pipe(filter((response) => response.type !== "loading"))
+  )
+
+  if (res.type === "network_fail") {
+    throw new Error(
+      `Dependency request "${targetRequest.name}" failed with a network error: ${
+        res.error instanceof Error ? res.error.message : String(res.error)
+      }`
+    )
+  }
+
+  if (res.type === "interceptor_error") {
+    // KernelInterceptorError is either "cancellation" or
+    // { humanMessage, error: RelayError } — surface the underlying cause
+    const detail =
+      typeof res.error === "object" &&
+      res.error !== null &&
+      "error" in res.error
+        ? `${res.error.error.kind}: ${res.error.error.message}`
+        : String(res.error)
+
+    throw new Error(
+      `Dependency request "${targetRequest.name}" failed: the active interceptor reported an error (${detail})`
+    )
+  }
+
+  if (res.type !== "success") {
+    throw new Error(
+      `Dependency request "${targetRequest.name}" failed (response type: ${res.type})`
+    )
+  }
+
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(
+      `Dependency request "${targetRequest.name}" returned a non-2xx status code: ${res.statusCode} ${res.statusText}`
+    )
+  }
+
+  executedResponses$.next(res)
+
+  // Run the dependency's test script as well, so its side effects (for
+  // example pulling values out of the response into environment variables)
+  // behave exactly like running the request on its own. Test results
+  // themselves are discarded — assertions in a dependency do not affect the
+  // calling request.
+  const postRequestScriptResult = await runPostRequestScript(
+    preRequestScriptResult.right.updatedEnvs,
+    res.req,
+    {
+      status: res.statusCode,
+      body: getTestableBody(res),
+      headers: res.headers,
+      statusText: res.statusText,
+      responseTime: res.meta.responseDuration,
+    },
+    preRequestScriptResult.right.updatedCookies ?? null,
+    inheritedTestScripts
+  )
+
+  if (E.isRight(postRequestScriptResult)) {
+    if (
+      hasEnvironmentChanges(
+        initialEnvsForComparison,
+        postRequestScriptResult.right.envs
+      )
+    ) {
+      updateEnvsAfterTestScript(
+        postRequestScriptResult,
+        initialEnvironmentIndex,
+        initialEnvName,
+        initialEnvsForComparison,
+        initialEnvID
+      )
+    }
+
+    const updatedCookies = postRequestScriptResult.right.updatedCookies
+
+    if (updatedCookies && cookieJarEntries !== null) {
+      await applyScriptCookieDelta(cookieJarEntries, updatedCookies)
+    }
+  } else {
+    // A broken test script on the dependency does not block the chain — the
+    // response was already received successfully
+    console.error(
+      `[Dependency Request "${targetRequest.name}" Post-Request Script Error]`,
+      postRequestScriptResult.left
+    )
+  }
+
+  return {
+    status: res.statusCode,
+    statusText: res.statusText,
+    headers: res.headers,
+    body: getTestableBody(res),
+    responseTime: res.meta.responseDuration,
+  }
 }
 
 const runPostRequestScript = (
@@ -452,10 +759,7 @@ export function runRESTRequest$(
   tab: Ref<HoppTab<HoppRequestDocument>>
 ): [
   () => void,
-  Promise<
-    | E.Left<"script_fail" | "cancellation">
-    | E.Right<Observable<HoppRESTResponse>>
-  >,
+  Promise<E.Left<string> | E.Right<Observable<HoppRESTResponse>>>,
 ] {
   let cancelCalled = false
   let cancelFunc: (() => void) | null = null
@@ -508,17 +812,26 @@ export function runRESTRequest$(
     .map((s) => s.testScript)
     .filter(hasActualScript)
 
+  // Backing implementation for `hopp.executeRequest()` calls in this
+  // request's pre-request script. The execution chain is seeded with the
+  // request being sent so dependencies pointing back to it (directly or
+  // through a longer chain) are reported as circular dependencies.
+  const executeRequestHook = createHoppExecuteRequestHook([
+    getRequestChainFrame(resolvedRequest),
+  ])
+
   const res = delegatePreRequestScriptRunner(
     resolvedRequest,
     initialEnvs,
     cookieJarEntries,
-    inheritedPreRequestScripts
+    inheritedPreRequestScripts,
+    executeRequestHook
   ).then(async (preRequestScriptResult) => {
     if (cancelCalled) return E.left("cancellation" as const)
 
     if (E.isLeft(preRequestScriptResult)) {
       console.error("[Pre-Request Script Error]", preRequestScriptResult.left)
-      return E.left("script_fail" as const)
+      return E.left(preRequestScriptResult.left)
     }
 
     const finalRequestVariables =
@@ -870,7 +1183,8 @@ export async function runTestRunnerRequest(
   inheritedVariables: HoppCollectionVariable[] = [],
   initialEnvironmentState: InitialEnvironmentState,
   inheritedPreRequestScripts: string[] = [],
-  inheritedTestScripts: string[] = []
+  inheritedTestScripts: string[] = [],
+  executeRequestHook?: HoppExecuteRequestHook
 ): Promise<
   | E.Left<"script_fail">
   | E.Right<{
@@ -896,11 +1210,20 @@ export async function runTestRunnerRequest(
   // Adds ~32ms latency but ensures immediate visual feedback
   await waitForBrowserPaint()
 
+  // `hopp.executeRequest()` support for requests run through the collection
+  // runner. When not supplied by a parent execution (nested dependency run),
+  // start a fresh execution chain seeded with this request so circular
+  // dependencies are still detected.
+  const resolvedExecuteRequestHook =
+    executeRequestHook ??
+    createHoppExecuteRequestHook([getRequestChainFrame(request)])
+
   return delegatePreRequestScriptRunner(
     request,
     initialEnvs,
     cookieJarEntries,
-    inheritedPreRequestScripts
+    inheritedPreRequestScripts,
+    resolvedExecuteRequestHook
   ).then(async (preRequestScriptResult) => {
     if (E.isLeft(preRequestScriptResult)) {
       console.error("[Pre-Request Script Error]", preRequestScriptResult.left)

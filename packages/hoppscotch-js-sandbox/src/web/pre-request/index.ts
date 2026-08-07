@@ -2,6 +2,7 @@ import { ConsoleEntry } from "faraday-cage/modules"
 import * as E from "fp-ts/Either"
 import { cloneDeep } from "lodash"
 import {
+  HoppExecuteRequestHook,
   HoppFetchHook,
   RunPreRequestScriptOptions,
   SandboxPreRequestResult,
@@ -46,7 +47,8 @@ const executePreRequestOnCage = async (
   envs: TestResult["envs"],
   request: HoppRESTRequest,
   cookies: Cookie[] | null,
-  hoppFetchHook?: HoppFetchHook
+  hoppFetchHook?: HoppFetchHook,
+  executeRequestHook?: HoppExecuteRequestHook
 ): Promise<E.Either<string, SandboxPreRequestResult> | "retry"> => {
   const consoleEntries: ConsoleEntry[] = []
   let finalEnvs = envs
@@ -63,6 +65,7 @@ const executePreRequestOnCage = async (
     ...defaultModules({
       handleConsoleEntry: (consoleEntry) => consoleEntries.push(consoleEntry),
       hoppFetchHook,
+      executeRequestHook,
     }),
 
     preRequestModule(
@@ -134,7 +137,8 @@ const runPreRequestScriptWithFaradayCage = async (
   envs: TestResult["envs"],
   request: HoppRESTRequest,
   cookies: Cookie[] | null,
-  hoppFetchHook?: HoppFetchHook
+  hoppFetchHook?: HoppFetchHook,
+  executeRequestHook?: HoppExecuteRequestHook
 ): Promise<E.Either<string, SandboxPreRequestResult>> => {
   try {
     const cage = await acquireCage()
@@ -145,7 +149,8 @@ const runPreRequestScriptWithFaradayCage = async (
       envs,
       request,
       cookies,
-      hoppFetchHook
+      hoppFetchHook,
+      executeRequestHook
     )
 
     if (firstAttempt !== "retry") {
@@ -160,7 +165,8 @@ const runPreRequestScriptWithFaradayCage = async (
       envs,
       request,
       cookies,
-      hoppFetchHook
+      hoppFetchHook,
+      executeRequestHook
     )
 
     if (retryResult === "retry") {
@@ -185,17 +191,19 @@ export const runPreRequestScript = (
   const { envs, experimentalScriptingSandbox = true } = options
 
   if (experimentalScriptingSandbox) {
-    const { request, cookies, hoppFetchHook } = options as Extract<
-      RunPreRequestScriptOptions,
-      { experimentalScriptingSandbox: true }
-    >
+    const { request, cookies, hoppFetchHook, executeRequestHook } =
+      options as Extract<
+        RunPreRequestScriptOptions,
+        { experimentalScriptingSandbox: true }
+      >
 
     return runPreRequestScriptWithFaradayCage(
       preRequestScript,
       envs,
       request,
       cookies,
-      hoppFetchHook
+      hoppFetchHook,
+      executeRequestHook
     )
   }
 
