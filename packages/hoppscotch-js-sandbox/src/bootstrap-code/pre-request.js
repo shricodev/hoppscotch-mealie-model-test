@@ -185,6 +185,15 @@
     fetch: fetch,
   }
 
+  // Cross-request execution (hoppscotch/hoppscotch#5861). The host supplies
+  // `executeRequest` on the global via the execute-request cage module; when
+  // absent (e.g. the hook wasn't provided), it stays undefined and
+  // `hopp.executeRequest` is simply not available — calling it throws a
+  // ReferenceError like any other missing API.
+  if (typeof executeRequest !== "undefined") {
+    globalThis.hopp.executeRequest = executeRequest
+  }
+
   // Make global fetch() an alias to hopp.fetch()
   // Both fetch() and hopp.fetch() respect interceptor settings
   if (typeof fetch !== "undefined") {

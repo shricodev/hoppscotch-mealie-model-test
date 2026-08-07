@@ -1,6 +1,7 @@
 import {
   Cookie,
   Environment,
+  HoppCollection,
   HoppCollectionVariable,
   HoppRESTHeader,
   HoppRESTHeaders,
@@ -8,6 +9,8 @@ import {
   HoppRESTRequestVariable,
 } from "@hoppscotch/data"
 import {
+  ExecuteRequestResponse,
+  HoppExecuteRequestHook,
   SandboxPreRequestResult,
   SandboxTestResult,
   TestDescriptor,
@@ -19,7 +22,7 @@ import * as O from "fp-ts/Option"
 import { flow, pipe } from "fp-ts/function"
 import { cloneDeep, isEqual } from "lodash-es"
 import { Observable, Subject } from "rxjs"
-import { filter } from "rxjs/operators"
+import { filter, first } from "rxjs/operators"
 import { Ref } from "vue"
 
 import { map } from "fp-ts/Either"
@@ -43,6 +46,10 @@ import {
   setSelectedEnvironmentIndex,
   updateEnvironment,
 } from "~/newstore/environments"
+import {
+  cascadeParentCollectionForProperties,
+  restCollectionStore,
+} from "~/newstore/collections"
 import { platform } from "~/platform"
 import { CookieJarService } from "~/services/cookie-jar.service"
 import {
@@ -359,7 +366,8 @@ const delegatePreRequestScriptRunner = (
     temp: Environment["variables"]
   },
   cookies: Cookie[] | null,
-  inheritedPreRequestScripts: string[] = []
+  inheritedPreRequestScripts: string[] = [],
+  hoppExecuteRequestHook?: HoppExecuteRequestHook
 ): Promise<E.Either<string, SandboxPreRequestResult>> => {
   const { preRequestScript } = request
   const experimentalScriptingSandbox = EXPERIMENTAL_SCRIPTING_SANDBOX.value
@@ -396,6 +404,7 @@ const delegatePreRequestScriptRunner = (
     cookies,
     experimentalScriptingSandbox: true,
     hoppFetchHook,
+    hoppExecuteRequestHook,
   })
 }
 
@@ -508,11 +517,21 @@ export function runRESTRequest$(
     .map((s) => s.testScript)
     .filter(hasActualScript)
 
+  // Top-level cross-request hook: the request being run here is the root of
+  // any hopp.executeRequest(...) chain, with no ancestors. This enables
+  // single-request Send to transparently pull in dependencies (the core
+  // motivation of hoppscotch/hoppscotch#5861).
+  const hoppExecuteRequestHook = createHoppExecuteRequestHook(
+    resolvedRequest.id || resolvedRequest._ref_id || resolvedRequest.name,
+    []
+  )
+
   const res = delegatePreRequestScriptRunner(
     resolvedRequest,
     initialEnvs,
     cookieJarEntries,
-    inheritedPreRequestScripts
+    inheritedPreRequestScripts,
+    hoppExecuteRequestHook
   ).then(async (preRequestScriptResult) => {
     if (cancelCalled) return E.left("cancellation" as const)
 
@@ -855,6 +874,263 @@ const applyScriptCookieDelta = async (
   }
 }
 
+// ---------------------------------------------------------------------------
+// Cross-request execution: hopp.executeRequest(nameOrId) (hoppscotch/hoppscotch#5861)
+// ---------------------------------------------------------------------------
+
+/**
+ * Stable identifier for a request used for dependency tracking / cycle
+ * detection. Prefers the persisted `id`, falls back to the stable `_ref_id`,
+ * then to the (possibly non-unique) `name`.
+ */
+const requestIdentity = (req: HoppRESTRequest): string =>
+  req.id || req._ref_id || req.name
+
+/**
+ * Recursively walks the personal REST collection tree looking for a request
+ * whose `name`, `id`, or `_ref_id` matches `target` (case-sensitive name
+ * match). Returns the request plus the slash-joined index path of the
+ * *folder* it lives in (the same `folderPath` shape
+ * `cascadeParentCollectionForProperties` consumes), or `null` if not found.
+ *
+ * Scope is intentionally limited to the currently open workspace's REST
+ * collections (cross-workspace sharing is out of scope for #5861).
+ */
+const findRESTRequestInCollections = (
+  target: string
+): { request: HoppRESTRequest; folderPath: string } | null => {
+  const collections: HoppCollection[] = restCollectionStore.value.state
+
+  const matches = (req: HoppRESTRequest): boolean =>
+    req.name === target ||
+    (typeof req.id === "string" && req.id === target) ||
+    (typeof req._ref_id === "string" && req._ref_id === target)
+
+  // Walk a collection node, tracking the index path of the folder we are in.
+  const walk = (
+    folder: HoppCollection,
+    indexPath: number[]
+  ): { request: HoppRESTRequest; folderPath: string } | null => {
+    const found = folder.requests.find((r): r is HoppRESTRequest =>
+      matches(r as HoppRESTRequest)
+    )
+    if (found) {
+      return {
+        request: found as HoppRESTRequest,
+        folderPath: indexPath.join("/"),
+      }
+    }
+    for (let i = 0; i < folder.folders.length; i++) {
+      const res = walk(folder.folders[i], [...indexPath, i])
+      if (res) return res
+    }
+    return null
+  }
+
+  for (let i = 0; i < collections.length; i++) {
+    const res = walk(collections[i], [i])
+    if (res) return res
+  }
+  return null
+}
+
+/**
+ * Builds the host-side hook backing `hopp.executeRequest(nameOrId)` for the
+ * request currently being executed (`currentRequestId`), given the chain of
+ * ancestors already in flight (`dependencyStack`).
+ *
+ * Calling the returned hook runs the named target request through the same
+ * real request-execution path a manual "Send" uses (same interceptor/proxy/
+ * header/auth/env-resolution path via `delegatePreRequestScriptRunner` →
+ * `getEffectiveRESTRequest` → `createRESTNetworkRequestStream`), waits for
+ * it to complete, and resolves with its response. A rejection (not found,
+ * circular dependency, pre-request failure, network/interceptor error, or a
+ * non-2xx status) stops the calling request's execution.
+ *
+ * The hook is a closure factory so each level of nesting gets its own hook
+ * with the extended ancestor chain, enabling arbitrary depth chains and
+ * cycle detection before any work is done.
+ */
+const createHoppExecuteRequestHook = (
+  currentRequestId: string,
+  dependencyStack: string[]
+): HoppExecuteRequestHook => {
+  return async (targetNameOrId: string): Promise<ExecuteRequestResponse> => {
+    if (!targetNameOrId || typeof targetNameOrId !== "string") {
+      throw new Error(
+        `hopp.executeRequest: expected a request name or id, got ${String(targetNameOrId)}`
+      )
+    }
+
+    const found = findRESTRequestInCollections(targetNameOrId)
+    if (!found) {
+      throw new Error(
+        `hopp.executeRequest: request "${targetNameOrId}" was not found in the current workspace's REST collections.`
+      )
+    }
+
+    const targetRequest = found.request
+    const targetId = requestIdentity(targetRequest)
+
+    // Cycle detection: include the current request in the running chain and
+    // reject if the target is already part of it. `dependencyStack` holds the
+    // ancestors of the current request, so the full in-flight chain is
+    // [...dependencyStack, currentRequestId].
+    const chain = [...dependencyStack, currentRequestId]
+    if (chain.includes(targetId)) {
+      throw new Error(
+        `hopp.executeRequest: circular dependency detected: ${[...chain, targetId].join(" -> ")}. ` +
+          `Request "${targetId}" is already being executed in this chain.`
+      )
+    }
+
+    // Resolve inherited collection properties for the target's folder, the
+    // same way a normal Send does, so inherited auth/headers/scripts/
+    // collection variables apply to the dependency too.
+    const inheritedProperties = cascadeParentCollectionForProperties(
+      found.folderPath,
+      "rest"
+    )
+
+    const inheritedPreRequestScripts = (inheritedProperties.scripts ?? [])
+      .map((s) => s.preRequestScript)
+      .filter(hasActualScript)
+
+    const inheritedHeaders = (inheritedProperties.headers ?? [])
+      .filter((h) => h.inheritedHeader)
+      .map((h) => h.inheritedHeader!)
+
+    const targetAuth =
+      targetRequest.auth.authType === "inherit" && targetRequest.auth.authActive
+        ? inheritedProperties.auth.inheritedAuth
+        : targetRequest.auth
+
+    const resolvedRequest: HoppRESTRequest = {
+      ...targetRequest,
+      auth: targetAuth ?? { authType: "none", authActive: false },
+      headers: [...inheritedHeaders, ...targetRequest.headers],
+    }
+
+    // Capture env state right before the dependency runs, mirroring normal
+    // Send (so env vars set earlier in the calling script are visible).
+    const initialState = captureInitialEnvironmentState()
+    const cookieJarEntries = getCookieJarEntries()
+
+    // Recursive hook for the target's own pre-request script, so nested
+    // hopp.executeRequest(...) chains work and cycles are caught early.
+    const targetHook = createHoppExecuteRequestHook(targetId, chain)
+
+    const preResult = await delegatePreRequestScriptRunner(
+      resolvedRequest,
+      initialState.initialEnvs,
+      cookieJarEntries,
+      inheritedPreRequestScripts,
+      targetHook
+    )
+
+    if (E.isLeft(preResult)) {
+      throw new Error(
+        `hopp.executeRequest: pre-request script of dependency "${targetId}" failed: ${preResult.left}`
+      )
+    }
+
+    // Merge script-side request mutations (preserves file uploads etc.).
+    const finalRequest = applyScriptRequestUpdates(
+      resolvedRequest,
+      preResult.right.updatedRequest
+    )
+
+    const finalRequestVariables = pipe(
+      targetRequest.requestVariables,
+      A.filter(({ active }) => active),
+      A.map(({ key, value }) => ({
+        key,
+        initialValue: value,
+        currentValue: value,
+        secret: false,
+      }))
+    )
+
+    const collectionVariables =
+      transformInheritedCollectionVariablesToAggregateEnv(
+        inheritedProperties.variables || []
+      ).map(({ key, initialValue, currentValue, secret }) => ({
+        key,
+        initialValue,
+        currentValue,
+        secret,
+      }))
+
+    const effectiveRequest = await getEffectiveRESTRequest(finalRequest, {
+      id: "env-id",
+      v: 2,
+      name: "Env",
+      variables: filterNonEmptyEnvironmentVariables(
+        combineEnvVariables({
+          environments: {
+            ...preResult.right.updatedEnvs,
+            temp: getTemporaryVariables(),
+          },
+          requestVariables: finalRequestVariables,
+          collectionVariables,
+        })
+      ),
+    })
+
+    // Send through the exact same network path a manual Send uses.
+    const [stream] = createRESTNetworkRequestStream(effectiveRequest)
+
+    const res = await stream
+      .pipe(
+        filter(
+          (r) =>
+            r.type === "success" ||
+            r.type === "network_fail" ||
+            r.type === "interceptor_error"
+        ),
+        first()
+      )
+      .toPromise()
+
+    if (!res || res.type !== "success") {
+      const reason =
+        res && "error" in res
+          ? String((res as { error: unknown }).error)
+          : "no response received"
+      throw new Error(
+        `hopp.executeRequest: dependency "${targetId}" failed to complete (${res ? res.type : "unknown"}): ${reason}`
+      )
+    }
+
+    // Per the spec, a non-2xx status counts as a dependency failure.
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      let bodySnippet = ""
+      try {
+        bodySnippet = new TextDecoder("utf-8")
+          .decode(res.body)
+          .replaceAll("\x00", "")
+          .slice(0, 200)
+      } catch {
+        // ignore decode errors
+      }
+      throw new Error(
+        `hopp.executeRequest: dependency "${targetId}" returned non-success status ${res.statusCode} ${res.statusText}. Body: ${bodySnippet}`
+      )
+    }
+
+    const rawBody = new TextDecoder("utf-8")
+      .decode(res.body)
+      .replaceAll("\x00", "")
+
+    return {
+      status: res.statusCode,
+      statusText: res.statusText,
+      headers: res.headers,
+      body: rawBody,
+    }
+  }
+}
+
 /**
  * Run the test runner request
  * @param request The request to run
@@ -896,11 +1172,20 @@ export async function runTestRunnerRequest(
   // Adds ~32ms latency but ensures immediate visual feedback
   await waitForBrowserPaint()
 
+  // Enable cross-request execution in collection runs too: each request in
+  // the run gets its own root hook so its pre-request script can pull in
+  // other requests via hopp.executeRequest(...) with full cycle detection.
+  const hoppExecuteRequestHook = createHoppExecuteRequestHook(
+    request.id || request._ref_id || request.name,
+    []
+  )
+
   return delegatePreRequestScriptRunner(
     request,
     initialEnvs,
     cookieJarEntries,
-    inheritedPreRequestScripts
+    inheritedPreRequestScripts,
+    hoppExecuteRequestHook
   ).then(async (preRequestScriptResult) => {
     if (E.isLeft(preRequestScriptResult)) {
       console.error("[Pre-Request Script Error]", preRequestScriptResult.left)

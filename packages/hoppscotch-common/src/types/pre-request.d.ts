@@ -355,6 +355,50 @@ declare namespace hopp {
     input: RequestInfo | URL,
     init?: RequestInit
   ): Promise<Response>
+
+  /**
+   * Cross-request execution (hoppscotch/hoppscotch#5861).
+   *
+   * Runs another request that lives in the currently open REST collection
+   * (looked up by `name`, `id`, or `_ref_id`) through the same real HTTP
+   * request-sending code path a manual "Send" uses (same interceptor, proxy
+   * and header logic), waits for it to fully complete, and resolves with its
+   * response. Lets a request depend on another without running a whole
+   * collection in a fixed order.
+   *
+   * The target request's own pre-request script runs first (so nested
+   * `hopp.executeRequest(...)` chains work), and any failure of the target
+   * — not found, circular dependency, network error, or non-2xx status —
+   * rejects the promise and stops the calling request's execution.
+   *
+   * The resolved response is plain data; parse JSON bodies with
+   * `JSON.parse(res.body)` inside the script.
+   *
+   * @param nameOrId - Name, `id`, or `_ref_id` of the target request.
+   * @returns Promise that resolves with the target request's response.
+   *
+   * @example
+   * const res = await hopp.executeRequest("Login")
+   * const token = JSON.parse(res.body).access_token
+   * hopp.env.set("ACCESS_TOKEN", token)
+   */
+  function executeRequest(nameOrId: string): Promise<HoppExecuteRequestResponse>
+}
+
+/**
+ * Plain-data response returned by `hopp.executeRequest()`. Methods are not
+ * marshalled across the sandbox boundary, so callers parse bodies themselves
+ * (e.g. `JSON.parse(res.body)`).
+ */
+interface HoppExecuteRequestResponse {
+  /** HTTP status code of the executed request's response (0 if unavailable). */
+  status: number
+  /** HTTP status text / reason phrase (e.g. "OK", "Not Found"). */
+  statusText: string
+  /** Response headers as a list of { key, value } pairs. */
+  headers: { key: string; value: string }[]
+  /** Raw response body decoded as a UTF-8 string. */
+  body: string
 }
 
 /**

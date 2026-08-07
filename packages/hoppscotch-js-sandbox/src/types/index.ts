@@ -195,6 +195,11 @@ export type RunPreRequestScriptOptions =
       cookies: Cookie[] | null // Exclusive to the Desktop App
       experimentalScriptingSandbox: true
       hoppFetchHook?: HoppFetchHook // Optional hook for hopp.fetch() implementation
+      // Optional hook for hopp.executeRequest() (cross-request execution).
+      // When provided, `hopp.executeRequest(nameOrId)` becomes available in
+      // pre-request scripts and runs the named request through the host's
+      // real request-execution path, resolving with its response.
+      hoppExecuteRequestHook?: HoppExecuteRequestHook
     }
   | {
       envs: TestResult["envs"]
@@ -370,3 +375,35 @@ export type HoppFetchHook = (
   input: RequestInfo | URL,
   init?: RequestInit
 ) => Promise<Response>
+
+/**
+ * Shape of the response object returned to a pre-request script by
+ * `hopp.executeRequest(nameOrId)`.
+ *
+ * This is a plain-data object (no methods) so it can be marshalled across
+ * the QuickJS sandbox boundary by faraday-cage's value marshaller.
+ */
+export type ExecuteRequestResponse = {
+  /** HTTP status code of the executed request's response (0 if unavailable). */
+  status: number
+  /** HTTP status text/reason phrase (e.g. "OK", "Not Found"). */
+  statusText: string
+  /** Response headers as a list of { key, value } pairs. */
+  headers: { key: string; value: string }[]
+  /** Raw response body decoded as a UTF-8 string. */
+  body: string
+}
+
+/**
+ * Hook function for implementing `hopp.executeRequest()` in pre-request scripts.
+ *
+ * The host (web app) supplies this hook; the sandbox cage module exposes it to
+ * user scripts as `hopp.executeRequest(nameOrId)`. Calling it must run the
+ * named request through the same real HTTP request-execution path a normal
+ * "Send" uses, await completion, and resolve with the response. A rejection
+ * signals failure (not found, circular dependency, network error, non-2xx…)
+ * and stops the calling request's execution.
+ */
+export type HoppExecuteRequestHook = (
+  targetNameOrId: string
+) => Promise<ExecuteRequestResponse>
