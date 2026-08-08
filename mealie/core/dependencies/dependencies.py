@@ -1,6 +1,7 @@
 import tempfile
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from shutil import rmtree
 from uuid import uuid4
@@ -105,6 +106,58 @@ async def get_current_user(
             return validate_long_live_token(session, token, payload.get("id"))
 
         if user_id is None:
+            raise credentials_exception
+
+        token_data = TokenData(user_id=user_id)
+    except PyJWTError as e:
+        raise credentials_exception from e
+
+    repos = get_repositories(session, group_id=None, household_id=None)
+
+    user = repos.users.get_one(token_data.user_id, "id", any_case=False)
+
+    # If we don't commit here, lazy-loads from user relationships will leave some table lock in postgres
+    # which can cause quite a bit of pain further down the line
+    session.commit()
+    if user is None:
+        raise credentials_exception
+    return user
+
+
+async def get_current_user_for_refresh(
+    request: Request,
+    token: str | None = Depends(oauth2_scheme_soft_fail),
+    session=Depends(generate_session),
+) -> PrivateUser:
+    """
+    Like get_current_user, but additionally accepts access tokens that expired no more than
+    TOKEN_TIME hours ago, so an expired session can be transparently exchanged for a new token.
+
+    Tokens that are invalid for any other reason (bad signature, unknown user, missing claims)
+    are still rejected, as are expired long-lived API tokens.
+    """
+    try:
+        return await get_current_user(request, token, session)
+    except HTTPException:
+        pass
+
+    if token is None and "mealie.access_token" in request.cookies:
+        # Try extract from cookie
+        token = request.cookies.get("mealie.access_token", "")
+    else:
+        token = token or ""
+
+    try:
+        payload = jwt.decode(token, settings.SECRET, algorithms=[ALGORITHM], options={"verify_exp": False})
+        user_id: str | None = payload.get("sub")
+        expires_at: int | None = payload.get("exp")
+
+        if user_id is None or expires_at is None or payload.get("long_token") is not None:
+            raise credentials_exception
+
+        # Recently expired tokens may be refreshed, but only within TOKEN_TIME hours of expiring
+        refresh_deadline = datetime.fromtimestamp(expires_at, UTC) + timedelta(hours=settings.TOKEN_TIME)
+        if datetime.now(UTC) >= refresh_deadline:
             raise credentials_exception
 
         token_data = TokenData(user_id=user_id)

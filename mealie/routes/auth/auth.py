@@ -10,7 +10,7 @@ from starlette.datastructures import URLPath
 
 from mealie.core import root_logger, security
 from mealie.core.config import get_app_settings
-from mealie.core.dependencies import get_current_user
+from mealie.core.dependencies import get_current_user_for_refresh
 from mealie.core.exceptions import MissingClaimException, UserLockedOut
 from mealie.core.security.providers.openid_provider import OpenIDProvider
 from mealie.core.security.security import get_auth_provider
@@ -144,9 +144,12 @@ async def oauth_callback(request: Request, session: Session = Depends(generate_s
     return MealieAuthToken.respond(access_token)
 
 
-@user_router.get("/refresh")
-async def refresh_token(current_user: PrivateUser = Depends(get_current_user)):
-    """Use a valid token to get another token"""
+# NOTE: this route is registered on the public router on purpose: the user router applies a
+# router-level get_current_user dependency which rejects expired tokens before the route's own
+# dependency runs, which would make it impossible to refresh an expired session.
+@public_router.get("/refresh")
+async def refresh_token(current_user: PrivateUser = Depends(get_current_user_for_refresh)):
+    """Exchange a valid or recently expired token for a new token"""
     access_token = security.create_access_token(data={"sub": str(current_user.id)})
     return MealieAuthToken.respond(access_token)
 

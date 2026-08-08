@@ -1,4 +1,6 @@
 import { ref, computed } from "vue";
+import type { Ref } from "vue";
+import type { AxiosInstance } from "axios";
 import type { UserOut } from "~/lib/api/types/user";
 import { clearAllStores } from "~/composables/store";
 import { clearComposableCaches } from "~/composables/use-clear-composable-caches";
@@ -25,6 +27,28 @@ interface AuthState {
 
 const authUser = ref<UserOut | null>(null);
 const authStatus = ref<"loading" | "authenticated" | "unauthenticated">("loading");
+
+let ongoingTokenRefresh: Promise<void> | null = null;
+
+/**
+ * Exchange the current access token for a new one via the backend refresh endpoint and store
+ * it in the token cookie. The backend also accepts recently expired tokens, so this can
+ * transparently restore an expired session. Concurrent callers share a single request.
+ */
+export function refreshAccessToken(
+  $axios: AxiosInstance,
+  tokenCookie: Ref<string | null | undefined>,
+): Promise<void> {
+  ongoingTokenRefresh ??= $axios
+    .get<{ access_token: string }>("/api/auth/refresh", { skipAuthRefreshRetry: true, suppressAlert: true })
+    .then((response) => {
+      tokenCookie.value = response.data.access_token;
+    })
+    .finally(() => {
+      ongoingTokenRefresh = null;
+    });
+  return ongoingTokenRefresh;
+}
 
 export function resetAuth() {
   authUser.value = null;
@@ -123,9 +147,7 @@ export const useAuthBackend = function (): AuthState {
     if (!tokenCookie.value) return;
 
     try {
-      const response = await $axios.get("/api/auth/refresh");
-      const { access_token } = response.data;
-      setToken(access_token);
+      await refreshAccessToken($axios, tokenCookie);
       await getSession();
     }
     catch (error: any) {
